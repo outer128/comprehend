@@ -254,10 +254,9 @@
     const GOAL = [10, 0];
     const ORIGIN = { x: 100, y: 60 };
     const STEP = 80;
-    // Keep the junction capture tight so the line follows the pointer instead
-    // of being pulled toward a corner from halfway down an edge.
-    const SNAP_RADIUS = 21;
-    const SNAP_BACK_RADIUS = 24;
+    // Small junction hit area: corners are registered when the pointer actually
+    // passes through them, not when it is pulled toward them from an edge.
+    const NODE_RADIUS = 22;
 
     const blockedEdges = [
       [[9, 0], [9, 1]],
@@ -294,6 +293,8 @@
     let drawing = false;
     let finished = false;
     let activePointerId = null;
+    let activeGestureRole = null; // start | move | finish-candidate
+    let gestureStartPosition = null;
     let lastPointerPosition = null;
     let previewPosition = null;
     let renderQueued = false;
@@ -405,7 +406,7 @@
 
     function direction(a, b) { return [b[0] - a[0], b[1] - a[1]]; }
 
-    // Evaluated only once, after the route reaches G.
+    // Evaluated only when the player finishes the route; Rule 1 requires G.
     function checkRules(route) {
       const visited = new Set(route.map(key));
       const endpointsCorrect = route.length > 1 && same(route[0], START) && same(route[route.length - 1], GOAL);
@@ -528,40 +529,82 @@
 
     function distance(a, b) { return Math.hypot(a[0] - b[0], a[1] - b[1]); }
 
-    function candidateNodes(current, pointer, movement) {
-      const options = [
+    function pointerUnitScale() {
+      const rect = board.getBoundingClientRect();
+      return rect.width > 0 ? 1000 / rect.width : 1;
+    }
+
+    function nodeHitRadius() {
+      // Keep touch targets comfortable on small screens without letting
+      // neighboring junction hit areas overlap.
+      return Math.min(STEP * 0.44, Math.max(NODE_RADIUS, 13 * pointerUnitScale()));
+    }
+
+    function goalHitRadius() {
+      // G gets a slightly more forgiving target so the final corner is not
+      // missed when the trace is only a few pixels short of the endpoint.
+      return Math.min(STEP * 0.48, Math.max(34, 17 * pointerUnitScale()));
+    }
+
+    function tapMoveThreshold() {
+      return Math.max(16, 10 * pointerUnitScale());
+    }
+
+    function adjacentNodes(current) {
+      return [
         [current[0] + 1, current[1]], [current[0] - 1, current[1]],
         [current[0], current[1] + 1], [current[0], current[1] - 1]
       ].filter(([x, y]) => x >= 0 && x <= COLS && y >= 0 && y <= ROWS);
+    }
+
+
+    function projectToSegment(p, a, b) {
+      const dx = b[0] - a[0], dy = b[1] - a[1];
+      const lengthSq = dx * dx + dy * dy;
+      const t = lengthSq ? Math.max(0, Math.min(1,
+        ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / lengthSq)) : 0;
+      const projected = [a[0] + dx * t, a[1] + dy * t];
+      return { t, point: projected, distance: distance(p, projected) };
+    }
+
+    function closestPointOnMovement(target, from, to) {
+      const dx = to[0] - from[0], dy = to[1] - from[1];
+      const lengthSq = dx * dx + dy * dy;
+      const t = lengthSq ? Math.max(0, Math.min(1,
+        ((target[0] - from[0]) * dx + (target[1] - from[1]) * dy) / lengthSq)) : 1;
+      const nearest = [from[0] + dx * t, from[1] + dy * t];
+      return { t, distance: distance(target, nearest) };
+    }
+
+    function previewForCurrentNode(pointer, movement) {
+      if (!path.length) return null;
+      const current = path[path.length - 1];
+      if (same(current, GOAL)) return null;
+      const origin = point(current);
       const speed = Math.hypot(movement[0], movement[1]);
       const moveUnit = speed ? [movement[0] / speed, movement[1] / speed] : [0, 0];
-      const segmentStart = lastPointerPosition || [pointer[0] - movement[0], pointer[1] - movement[1]];
-      const vx = pointer[0] - segmentStart[0];
-      const vy = pointer[1] - segmentStart[1];
-      const segmentLengthSq = vx * vx + vy * vy;
-      return options.map(node => {
-        const target = point(node);
-        const origin = point(current);
-        const unit = [(target[0] - origin[0]) / STEP, (target[1] - origin[1]) / STEP];
-        const alignment = unit[0] * moveUnit[0] + unit[1] * moveUnit[1];
-        const dist = distance(pointer, target);
-
-        // Also measure whether the pointer's actual movement passed close to
-        // this junction. This keeps fast drags reliable without enlarging the
-        // magnetic snap radius.
-        const t = segmentLengthSq > 0
-          ? Math.max(0, Math.min(1, ((target[0] - segmentStart[0]) * vx + (target[1] - segmentStart[1]) * vy) / segmentLengthSq))
-          : 1;
-        const closest = [segmentStart[0] + vx * t, segmentStart[1] + vy * t];
-        const sweptDist = distance(closest, target);
-
-        // Direction is only a small tie-breaker, never a long-range pull.
-        return {
-          node, target, dist, sweptDist, sweptT: t, alignment,
-          progress: (pointer[0] - origin[0]) * unit[0] + (pointer[1] - origin[1]) * unit[1],
-          score: Math.min(dist, sweptDist) - alignment * 3
-        };
-      }).sort((a, b) => a.score - b.score);
+      const previous = path.length > 1 ? path[path.length - 2] : null;
+      const choices = adjacentNodes(current)
+        .filter(node => !(previous && same(node, previous)))
+        .filter(node => !path.some(visited => same(visited, node)))
+        .map(node => {
+          const target = point(node);
+          const projection = projectToSegment(pointer, origin, target);
+          const vx = (target[0] - origin[0]) / STEP;
+          const vy = (target[1] - origin[1]) / STEP;
+          const alignment = vx * moveUnit[0] + vy * moveUnit[1];
+          // Distance to the candidate grid edge does the real work. Direction
+          // is only a gentle tie-breaker at junctions, never a magnetic pull.
+          return { node, projection, alignment,
+            score: projection.distance - alignment * Math.min(7, speed * .08) };
+        })
+        .sort((a, b) => a.score - b.score);
+      if (!choices.length) return null;
+      const best = choices[0];
+      // The preview remains on the nearest legal edge. It follows pointer
+      // movement continuously; only entering a node's small hit area commits
+      // the next segment to the route.
+      return best.projection.point;
     }
 
     function drawRoute() {
@@ -570,7 +613,7 @@
         return;
       }
       const points = path.map(point);
-      if (drawing && previewPosition) points.push(previewPosition);
+      if (drawing && previewPosition && distance(points[points.length - 1], previewPosition) > 0.5) points.push(previewPosition);
       const d = points.map((p, i) => `${i === 0 ? 'M' : 'L'} ${p[0].toFixed(2)} ${p[1].toFixed(2)}`).join(' ');
       routeElement.setAttribute('d', d);
     }
@@ -587,80 +630,99 @@
     function appendNode(node) {
       if (path.some(p => same(p, node))) return false;
       if (!adjacent(path[path.length - 1], node)) return false;
-      // Reaching G only places the endpoint. Validation waits for pointerup.
       path.push(node);
       return true;
     }
 
-    function updatePreview(pointer, movement) {
-      if (!path.length || !drawing) { previewPosition = null; return; }
-      const current = path[path.length - 1];
-      if (same(current, GOAL)) { previewPosition = null; return; }
-      const candidates = candidateNodes(current, pointer, movement);
-      const best = candidates[0];
-      if (!best) { previewPosition = null; return; }
-      const previous = path.length > 1 ? path[path.length - 2] : null;
-      if (previous && same(best.node, previous)) { previewPosition = null; return; }
-      if (path.some(p => same(p, best.node))) { previewPosition = null; return; }
-      const origin = point(current);
-      const dx = (best.target[0] - origin[0]) / STEP;
-      const dy = (best.target[1] - origin[1]) / STEP;
-      const progress = Math.max(0, Math.min(STEP, best.progress));
-      previewPosition = [origin[0] + dx * progress, origin[1] + dy * progress];
-    }
-
     function processPointerPosition(pointer) {
       if (!drawing || finished || !path.length) return;
-      const movement = lastPointerPosition
-        ? [pointer[0] - lastPointerPosition[0], pointer[1] - lastPointerPosition[1]]
-        : [0, 0];
-      let guard = 0;
-      // Track how far along this pointer movement segment has already been
-      // consumed, so a just-crossed junction cannot immediately be undone by
-      // the same coalesced movement sample.
+      const previousPointer = lastPointerPosition || pointer;
+      const movement = [pointer[0] - previousPointer[0], pointer[1] - previousPointer[1]];
+      const movementLength = Math.hypot(movement[0], movement[1]);
+      const moveUnit = movementLength ? [movement[0] / movementLength, movement[1] / movementLength] : [0, 0];
       let consumedT = -0.001;
+      let guard = 0;
 
-      while (drawing && guard++ < 14) {
+      // Track the cursor continuously, but advance the route head using either
+      // a junction crossing OR the cursor's position beyond an adjacent node.
+      // The second case is important: when a direction gets blocked, moving
+      // away in another direction can immediately select that edge without
+      // dragging the cursor back to the exact point where it got stuck.
+      while (guard++ < 20 && path.length) {
         const current = path[path.length - 1];
-        if (same(current, GOAL)) break;
-        const candidates = candidateNodes(current, pointer, movement);
-        const best = candidates[0];
-        if (!best) break;
-
-        // Moving back over the previous junction retracts the last segment, as in a physical trace puzzle.
-        if (path.length > 1 && same(best.node, path[path.length - 2])) {
-          const movedBackAcrossJunction = best.sweptDist <= SNAP_BACK_RADIUS &&
-            best.sweptT > consumedT + 0.02 && best.alignment > 0.25;
-          if ((best.dist <= SNAP_BACK_RADIUS && best.alignment > 0.25) || movedBackAcrossJunction) {
-            consumedT = Math.max(consumedT, best.sweptT);
-            path.pop();
-            continue;
+        const origin = point(current);
+        const candidates = adjacentNodes(current).map(node => {
+          const target = point(node);
+          const hit = closestPointOnMovement(target, previousPointer, pointer);
+          const dx = node[0] - current[0];
+          const dy = node[1] - current[1];
+          const ux = dx, uy = dy; // Every edge is one grid unit, so this is normalized.
+          const alignment = ux * moveUnit[0] + uy * moveUnit[1];
+          const relative = [pointer[0] - origin[0], pointer[1] - origin[1]];
+          const forward = relative[0] * ux + relative[1] * uy;
+          const crossTrack = Math.abs(relative[0] * uy - relative[1] * ux);
+          const isPrevious = path.length > 1 && same(node, path[path.length - 2]);
+          const visited = path.some(p => same(p, node));
+          const hitRadius = nodeHitRadius();
+          const closeAtPointer = distance(pointer, target) <= hitRadius;
+          const crossedOnMovement = hit.distance <= hitRadius && hit.t > consumedT + 0.002;
+          const passedBeyondNode = forward >= STEP - hitRadius && crossTrack <= Math.max(30, hitRadius * 1.35);
+          const movedBackPastNode = forward <= -(STEP - hitRadius) && crossTrack <= Math.max(30, hitRadius * 1.35);
+          return {
+            node, hit, alignment, isPrevious, visited,
+            closeAtPointer, crossedOnMovement, passedBeyondNode, movedBackPastNode,
+            crossTrack,
+            // A candidate aligned with the latest cursor direction wins at a
+            // junction; distance breaks ties when the pointer is diagonal.
+            score: hit.distance - alignment * Math.min(10, movementLength * 0.06)
+          };
+        }).filter(item => {
+          if (item.isPrevious) {
+            return item.closeAtPointer ||
+              (item.crossedOnMovement && item.alignment < -0.08) ||
+              item.movedBackPastNode;
           }
-          break;
-        }
-        if (path.some(p => same(p, best.node))) break;
+          if (item.visited) return false;
+          return item.closeAtPointer || item.crossedOnMovement || item.passedBeyondNode;
+        }).sort((a, b) => {
+          const at = a.crossedOnMovement ? a.hit.t : 1;
+          const bt = b.crossedOnMovement ? b.hit.t : 1;
+          if (Math.abs(at - bt) > 0.03) return at - bt;
+          return a.score - b.score;
+        });
 
-        // Capture a junction only when the pointer is genuinely close to it.
-        // The former long-distance progress snap made corners feel magnetic.
-        const pointerPassedJunction = best.sweptDist <= SNAP_RADIUS &&
-          best.sweptT > consumedT + 0.02 && best.alignment > 0.12;
-        if (best.dist > SNAP_RADIUS && !pointerPassedJunction) break;
-        if (!appendNode(best.node)) break;
-        consumedT = Math.max(consumedT, best.sweptT);
+        const hit = candidates[0];
+        if (!hit) break;
+        consumedT = Math.max(consumedT, hit.crossedOnMovement ? hit.hit.t : 1);
+        if (hit.isPrevious) path.pop();
+        else if (!appendNode(hit.node)) break;
       }
 
+      previewPosition = previewForCurrentNode(pointer, movement);
       lastPointerPosition = pointer;
-      if (drawing && !finished) updatePreview(pointer, movement);
-      else previewPosition = null;
       queueDraw();
     }
 
-    function completeAttempt() {
+    function completeAttempt(releasePosition) {
+      // A release between grid corners finishes at the last committed corner.
+      // Near G, gently complete the final edge when the route head is already
+      // at one of G's adjacent corners; this avoids a frustrating one-step-short
+      // finish without making distant taps count as reaching the goal.
+      const current = path[path.length - 1];
+      if (current && !same(current, GOAL) &&
+          distance(releasePosition, point(GOAL)) <= goalHitRadius() &&
+          adjacent(current, GOAL) && !path.some(p => same(p, GOAL))) {
+        appendNode(GOAL);
+      }
+
       drawing = false;
       finished = true;
       previewPosition = null;
+      // Remove any uncommitted preview segment from the visible line as well.
+      queueDraw();
 
-      // Conditions 1–8 are evaluated together only when the route reaches G.
+      // Conditions 1–8 are evaluated together when the player finishes an attempt.
+      // Rule 1 requires the route to end at G; elsewhere it remains unlit.
       const checks = checkRules(path);
       const pinkSeparated = pinkIsSeparated(path);
 
@@ -700,62 +762,98 @@
       renderIndicators({ cascadeCount: firstEightSatisfied ? 8 : 0 });
     }
 
+    function capturePointer(event) {
+      try { board.setPointerCapture(event.pointerId); } catch (_) { /* Optional on browsers without pointer capture. */ }
+    }
+
     function startDrawing(event) {
       if (clearScreen.hidden === false || finished) return;
+      if (event.pointerType !== 'touch' && event.button !== 0) return;
       const pointer = pointToSvg(event);
-      if (!path.length) {
-        if (distance([pointer.x, pointer.y], point(START)) > 35) return;
+      const position = [pointer.x, pointer.y];
+
+      if (!drawing) {
+        // The first tap/click is accepted only at S.
+        if (distance(position, point(START)) > 35) return;
         path = [START.slice()];
-      } else {
-        const currentPoint = point(path[path.length - 1]);
-        if (distance([pointer.x, pointer.y], currentPoint) > 43) return;
+        drawing = true;
+        activePointerId = event.pointerId;
+        activeGestureRole = 'start';
+        gestureStartPosition = position;
+        lastPointerPosition = position;
+        previewPosition = null;
+        capturePointer(event);
+        queueDraw();
+        event.preventDefault();
+        return;
       }
-      drawing = true;
+
+      // Any tap/click on the board can finish the attempt. If the gesture
+      // becomes a swipe, it instead continues drawing from the new touch point.
+      // A tap between grid corners therefore ends at the last committed corner.
       activePointerId = event.pointerId;
-      lastPointerPosition = [pointer.x, pointer.y];
-      previewPosition = null;
-      try { board.setPointerCapture(event.pointerId); } catch (_) { /* Some browsers may not support capture. */ }
-      queueDraw();
+      gestureStartPosition = position;
+      activeGestureRole = 'finish-candidate';
+      lastPointerPosition = position;
+      capturePointer(event);
       event.preventDefault();
     }
 
     function moveDrawing(event) {
-      if (!drawing || event.pointerId !== activePointerId || finished) return;
+      if (!drawing || finished) return;
+      // Mouse movement continues after the initial S click. Touch movement is
+      // accepted only during the current finger gesture; the trace persists
+      // between separate swipes/taps.
+      if (event.pointerType === 'touch' && event.pointerId !== activePointerId) return;
+      if (activePointerId !== null && event.pointerType !== 'touch' &&
+          event.pointerId !== activePointerId && event.buttons !== 0) return;
+
       const samples = typeof event.getCoalescedEvents === 'function'
-        ? event.getCoalescedEvents()
-        : [event];
+        ? event.getCoalescedEvents() : [event];
       for (const sample of samples) {
         const p = pointToSvg(sample);
-        processPointerPosition([p.x, p.y]);
-        if (finished) break;
+        const position = [p.x, p.y];
+        if (sample.pointerId === activePointerId && activeGestureRole === 'finish-candidate' &&
+            gestureStartPosition && distance(position, gestureStartPosition) > tapMoveThreshold()) {
+          activeGestureRole = 'move';
+          }
+        processPointerPosition(position);
       }
       event.preventDefault();
     }
 
     function stopDrawing(event) {
-      if (!drawing) return;
-      if (activePointerId !== null && event && event.pointerId !== activePointerId) return;
+      if (activePointerId === null || !event || event.pointerId !== activePointerId) return;
+      const role = activeGestureRole;
+      const p = pointToSvg(event);
+      const releasePosition = [p.x, p.y];
+      const wasTap = gestureStartPosition && distance(releasePosition, gestureStartPosition) <= tapMoveThreshold();
 
-      let releasedAtGoal = false;
-      if (event && event.type === 'pointerup') {
-        // Process the pointerup coordinate too, in case the last movement event
-        // was not delivered separately by the browser.
-        const p = pointToSvg(event);
-        const releasePosition = [p.x, p.y];
-        processPointerPosition(releasePosition);
-        releasedAtGoal = distance(releasePosition, point(GOAL)) <= SNAP_RADIUS + 2 &&
-          path.length > 0 && same(path[path.length - 1], GOAL);
-      }
+      // A swipe's final pointer-up position may contain one last segment.
+      // A genuine tap must not move the route: it submits exactly the latest
+      // committed corner, not the uncommitted preview under the pointer.
+      if (!wasTap || role === 'move') processPointerPosition(releasePosition);
 
-      drawing = false;
       activePointerId = null;
-      lastPointerPosition = null;
+      activeGestureRole = null;
+      gestureStartPosition = null;
+      lastPointerPosition = releasePosition;
+
+      if (role === 'finish-candidate' && wasTap && !finished && path.length > 0) {
+        completeAttempt(releasePosition);
+      } else {
+        previewPosition = null;
+        queueDraw();
+      }
+    }
+
+    function cancelGesture(event) {
+      if (activePointerId === null || !event || event.pointerId !== activePointerId) return;
+      activePointerId = null;
+      activeGestureRole = null;
+      gestureStartPosition = null;
       previewPosition = null;
       queueDraw();
-
-      // No judgement on pointermove, pointercancel, or loss of pointer capture.
-      // The player must release the pointer while it is at G.
-      if (releasedAtGoal && !finished) completeAttempt();
     }
 
     function resetAttempt() {
@@ -763,6 +861,8 @@
       drawing = false;
       finished = false;
       activePointerId = null;
+      activeGestureRole = null;
+      gestureStartPosition = null;
       lastPointerPosition = null;
       previewPosition = null;
       // Reset every visible light, but retain the hidden target pattern once
@@ -781,10 +881,10 @@
     }
 
     board.addEventListener('pointerdown', startDrawing);
-    board.addEventListener('pointermove', moveDrawing);
+    window.addEventListener('pointermove', moveDrawing, { passive: false });
     board.addEventListener('pointerup', stopDrawing);
-    board.addEventListener('pointercancel', stopDrawing);
-    board.addEventListener('lostpointercapture', stopDrawing);
+    board.addEventListener('pointercancel', cancelGesture);
+    board.addEventListener('lostpointercapture', cancelGesture);
     board.addEventListener('contextmenu', event => event.preventDefault());
     resetButton.addEventListener('click', resetAttempt);
     playAgainButton.addEventListener('click', restartPuzzle);
